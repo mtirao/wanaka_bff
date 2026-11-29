@@ -111,6 +111,8 @@ Default simulated topology: `auth` on 4101/4102, `users` on 4201/4202, `orders` 
 
 ## Manual testing with curl
 
+The complete step-by-step guide with expected results is in [`TEST.md`](TEST.md); the essentials are below.
+
 Start `mix wanaka.sim` and `mix run --no-halt` in two terminals. The simulator accepts **any username with any password except empty or `"wrong"`**, and always returns user `{"id":"user-42","role":"member"}`.
 
 ```bash

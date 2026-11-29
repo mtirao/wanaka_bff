@@ -25,3 +25,7 @@ wanaka_bff-*.tar
 
 # ElixirLS language server cache
 /.elixir_ls/
+
+# curl cookie jars from manual testing (contain session cookies)
+jar.txt
+*.jar.txt
