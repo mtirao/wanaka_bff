@@ -6,7 +6,8 @@ config :wanaka_bff,
   cors_allowed_origins: ["http://localhost:5173", "http://127.0.0.1:5173"],
   session: [
     cookie_name: "wanaka_session",
-    secret_key_base: "dev-only-secret-change-in-production-at-least-64-bytes-long-0123456789abcdef",
+    secret_key_base:
+      "dev-only-secret-change-in-production-at-least-64-bytes-long-0123456789abcdef",
     ttl_ms: 3_600_000,
     sweep_interval_ms: 60_000,
     secure: false,
@@ -27,6 +28,12 @@ config :wanaka_bff,
   auth: [
     service: :auth,
     login_path: "/login"
+  ],
+  # GET /api/profile is served from this service/path. The simulated `users`
+  # nodes mimic wanaka_profiles; config/dev.exs points it at the real service.
+  profile: [
+    service: :users,
+    path: "/api/wanaka/profile/me"
   ],
   lb: [
     default_strategy: WanakaBff.LB.Strategy.RoundRobin,

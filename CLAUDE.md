@@ -20,8 +20,9 @@ mix test                             # full suite (~3s)
 mix test test/wanaka_bff/lb_test.exs # one file
 mix test test/wanaka_bff/lb_test.exs:15   # one test by line
 
-mix wanaka.sim                       # terminal 1: simulated auth/users/orders microservices
-mix run --no-halt                    # terminal 2: the BFF on http://localhost:4000
+mix wanaka.sim                       # terminal 1: simulated users/orders (+ auth with WANAKA_AUTH=sim)
+mix run --no-halt                    # terminal 2: the BFF on http://localhost:4000 (auth → wanaka_authentication :3001)
+WANAKA_AUTH=sim mix run --no-halt    # BFF with the simulated auth nodes instead
 iex -S mix                           # BFF with an interactive shell
 ```
 
@@ -67,7 +68,12 @@ Supervision tree (`lib/wanaka_bff/application.ex`), started in order:
 
 ### Key behaviours (and why)
 
-- **Auth (token-handler pattern):** `POST /api/auth/login` calls the `:auth` service's `/login`, takes the JWT from `token` / `access_token` / `jwt`, stores it in ETS and sets the `wanaka_session` cookie (`HttpOnly; SameSite=Lax`, value `session_id.hmac`). The browser never sees the JWT. Downstream calls get `Authorization: Bearer <jwt>`.
+- **Auth (token-handler pattern):** `POST /api/auth/login` (JSON `{username | email, password}`) calls the `:auth` service's `login_path`, takes the JWT from `token` / `access_token` / `jwt` / `accesstoken`, stores it in ETS and sets the `wanaka_session` cookie (`HttpOnly; SameSite=Lax`, value `session_id.hmac`). The browser never sees the JWT. Downstream calls get `Authorization: Bearer <jwt>`.
+  - `auth: [credentials: :json]` (default, simulator): `POST login_path` with the JSON body as received.
+  - `auth: [credentials: :basic]` (**wanaka_authentication**): `GET login_path` with `Authorization: Basic base64(username:password)` (`username`, else `email`).
+  - The session `user` is the response's `user` if present; otherwise the JWT claims plus `id` (= `sub`) and the `username` used to log in (wanaka_authentication returns only `aud`/`sub`/`exp`).
+  - Logout only deletes the BFF session; wanaka_authentication has no revoke endpoint.
+- **Profile (`GET` / `POST` / `PUT /api/profile`):** forwards the session's bearer JWT to the `profile` service/path (dev: **wanaka_profiles** `/api/wanaka/profile/me` on :3002, which resolves the user from the JWT `sub`) with the same method. Writes forward **only** the 8 profile fields (`cellphone email firstname lastname phone gender address city`). Statuses pass through: GET 200 / 404 `PROFILE_NOT_FOUND` (no profile yet); POST (create) 204 / 409 `PROFILE_ALREADY_EXISTS`; PUT (update) 204 / 404; 400 `INVALID_REQUEST_BODY` (every field is required, as strings); 502 when unreachable. An upstream **401** ends the BFF session (`drop_session/1`: session deleted, user cache cleared, cookie expired; `401 {"error":"session_expired"}`) **only when the token really expired** (`errorCode` `TOKEN_EXPIRED`, or the JWT's own `exp` is past). Any other 401 for a live token (`TOKEN_OUTDATED`, `INVALID_TOKEN`, …) keeps the session and returns `502 {"error":"upstream_auth_rejected", "service", "message", "upstream"}` plus a log warning — signing in again would get the same kind of token, so ending the session caused a login loop.
 - **Identity headers:** authenticated downstream calls also carry `x-user-id`, `x-user-name`, `x-user-role`, built from the server-side session only. Client request headers are **not** forwarded, so these cannot be spoofed.
 - **Retries:** only `GET`/`HEAD`/`OPTIONS`, up to `max_retries`, on transport errors or 502/503/504, never re-using a node within one request. When no untried node remains, the **last real upstream outcome is returned** (e.g. a single failing node yields its actual `503`, not a synthetic `502`). A `502 bad_gateway` from the BFF means no upstream answered at all.
 - **Circuit breaker:** `circuit_failure_threshold` consecutive failures (transport error or 5xx) open the circuit; after `circuit_cooldown_ms` it becomes `:half_open` (lazily on selection, or by the health checker). A `:half_open` node admits at most `half_open_max_probes` concurrent requests (permit in counter slot 5); others skip it without consuming a retry. A success closes it, a failure re-opens it.
@@ -91,7 +97,11 @@ Everything is under `config :wanaka_bff` in `config/config.exs`; `config/test.ex
 - `session`: `cookie_name`, `secret_key_base` (**dev value — replace in production**), `ttl_ms`, `secure`, `same_site`
 - `rate_limiter`: `enabled`, `capacity` (60), `refill_per_sec` (10.0)
 - `cache`: `default_ttl_ms`, `sweep_interval_ms`, `inflight_timeout_ms`
-- `auth`: `service` (`:auth`), `login_path` (`/login`)
+- `auth`: `service` (`:auth`), `login_path` (`/login`), `credentials` (`:json` | `:basic`)
+- `profile`: `service` (`:users` in config.exs — the simulated users nodes serve the wanaka_profiles-style route; `:profiles` in dev), `path` (`/api/wanaka/profile/me`)
+- **`config/dev.exs`** runs the real auth and profiles nodes with `start_health_checker: false`: single nodes have nothing to fail over to, and a 5 s probe of `/api/wanaka/openapi.json` flooded the services' request logs. Failures are still handled per request by the circuit breaker. Re-enable with `start_health_checker: true` (+ e.g. `health_check_interval_ms: 60_000`).
+- **`config/dev.exs`** also registers `profiles` → wanaka_profiles `http://127.0.0.1:3002` (`WANAKA_PROFILES_URL` overrides; health `/api/wanaka/openapi.json`, `external: true`). `WANAKA_AUTH=sim` switches auth **and** profile back to the simulator (the real profiles service only accepts real auth JWTs). `PORT` overrides 4000 in dev, e.g. to run a second BFF.
+- **`config/dev.exs`** points `auth` at the real **wanaka_authentication** (`~/Workspace/haskell/wanaka_authentication`): node `http://127.0.0.1:3001` (`WANAKA_AUTH_URL` overrides), `login_path: "/api/wanaka/accounts/login"`, `credentials: :basic`, `health_path: "/api/wanaka/openapi.json"` (its only public route that needs no DB). Set `WANAKA_AUTH=sim` to keep the simulated auth nodes. Nodes with `external: true` are skipped by `mix wanaka.sim`.
 - `lb`: `health_check_interval_ms`, `health_check_timeout_ms`, `healthy_threshold`, `unhealthy_threshold`, `circuit_failure_threshold`, `circuit_cooldown_ms`, `half_open_max_probes`, `request_timeout_ms`, `max_retries`, `ewma_alpha`
 - `services`: per service `strategy`, `health_path`, `nodes: [%{id, base_url, weight}]`, optional `cache`
 
@@ -105,6 +115,8 @@ Default simulated topology: `auth` on 4101/4102, `users` on 4201/4202, `orders` 
 | `POST /api/auth/login` | no | JSON `{"username","password"}` → `200 {"user":…}` + cookie; upstream errors (e.g. 401) passed through |
 | `POST /api/auth/logout` | cookie | Deletes the session and cached entries, clears the cookie |
 | `GET /api/auth/me` | cookie | `{"user":…}` or `401` |
+| `GET /api/profile` | cookie | Profile of the session's JWT `sub` from the `profile` service; upstream 401 ends the session (`session_expired`) |
+| `POST` / `PUT /api/profile` | cookie | Create / replace that profile (JSON with the 8 profile fields; others dropped) → `204`; same 401 handling |
 | `GET /api/bff/dashboard` | cookie | Aggregated profile + orders, `x-cache` header |
 | `ANY /api/services/:service/*path` | cookie | Load-balanced pass-through; `x-upstream-backend` header; `404 unknown_service`, `405` for unsupported methods |
 | `GET /internal/lb/status` | **none** | Live JSON: services, backends (health, circuit, conns, probes, errors, EWMA), cache stats, session and bucket counts |
@@ -194,6 +206,10 @@ When asserting round-robin order, assert rotation, not a fixed first node: earli
 6. `LeaseMonitor`, so killed callers never leak `active_conns`; `Pool.acquire/2` now returns a lease and `Pool.release/1` takes it.
 7. Retry exhaustion returns the last real upstream response (503 passes through instead of becoming 502).
 8. Proxied writes clear the target service's cached GETs for all users.
+9. Login adapter for wanaka_authentication: `credentials: :basic` (GET + Basic auth), `accesstoken` field, claims-based user gets `id`/`username`; dev config targets :3001; `external: true` nodes; simulator route `GET /api/wanaka/accounts/login` mirrors the real service for tests.
+10. `GET /api/profile` backed by wanaka_profiles (dev) / simulated users nodes (default + tests); upstream 401 ends the session; `PORT` override in dev.
+11. `POST` / `PUT /api/profile` (create / update, profile fields only); the simulator's profile routes are stateful (`Simulator.ProfileStore`, an unlinked named Agent shared by all simulated nodes — restart `mix wanaka.sim` to reset it).
+12. Fixes: profile 401 for a live token → 502 `upstream_auth_rejected` instead of ending the session (login loop when wanaka_authentication predated `token_use`); no active health probing of the real services in dev (openapi.json request flood).
 
 ## Known gaps / open items
 

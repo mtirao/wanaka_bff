@@ -7,9 +7,12 @@ Step-by-step checks for WanakaBff using `curl`. Each step lists the command and 
 Run each in its own terminal, from the project root:
 
 ```bash
-mix wanaka.sim       # terminal 1: simulated auth, users and orders services
-mix run --no-halt    # terminal 2: the BFF on http://localhost:4000
+WANAKA_AUTH=sim mix wanaka.sim       # terminal 1: simulated auth, users and orders services
+WANAKA_AUTH=sim mix run --no-halt    # terminal 2: the BFF on http://localhost:4000
 ```
+
+`WANAKA_AUTH=sim` is needed for this guide: without it the dev config sends logins to the real
+wanaka_authentication service on :3001 (see "Real auth service" at the end).
 
 The simulator starts these nodes:
 
@@ -320,3 +323,66 @@ Expected:
 ## Reset
 
 To get back to a clean state, restart the BFF (`Ctrl+C` twice, then `mix run --no-halt`). All sessions, cache and LB metrics are in memory. Restarting `mix wanaka.sim` resets every node's fault flags.
+
+---
+
+## Real auth service (wanaka_authentication)
+
+Without `WANAKA_AUTH=sim`, `config/dev.exs` points the `auth` service at wanaka_authentication
+(`http://127.0.0.1:3001`, override with `WANAKA_AUTH_URL`). Start it first, then:
+
+```bash
+mix wanaka.sim       # optional: users/orders only (the external auth node is not simulated)
+mix run --no-halt
+
+# Health: the auth backend should become "healthy" (probe: GET /api/wanaka/openapi.json)
+curl -s localhost:4000/internal/lb/status | python3 -m json.tool | grep -A12 wanaka-auth-1
+
+# Wrong credentials: the service's own envelope is passed through
+curl -i -X POST localhost:4000/api/auth/login \
+  -H 'content-type: application/json' -d '{"username":"nobody","password":"nope"}'
+# Expected: 401 {"errorCode":"INVALID_CREDENTIALS",...}
+
+# Real tenant (needs a row in wanaka_authentication's `tenants` table)
+curl -i -c jar.txt -X POST localhost:4000/api/auth/login \
+  -H 'content-type: application/json' -d '{"username":"<user_name>","password":"<password>"}'
+# Expected: 200 {"user":{"id":"<user_id>","sub":"<user_id>","username":"<user_name>","aud":...,"exp":...}}
+curl -b jar.txt localhost:4000/api/auth/me
+```
+
+`email` is accepted in place of `username`.
+
+### Profile (wanaka_profiles on :3002)
+
+With the real services, `GET /api/profile` forwards the session JWT to wanaka_profiles
+(`GET /api/wanaka/profile/me`, user = JWT `sub`):
+
+```bash
+curl -s localhost:4000/internal/lb/status | python3 -m json.tool | grep -A12 wanaka-profiles-1   # healthy
+curl -i localhost:4000/api/profile                  # 401 without a session
+curl -i -b jar.txt localhost:4000/api/profile       # 200 profile, or 404 PROFILE_NOT_FOUND
+
+# Create (204; 409 PROFILE_ALREADY_EXISTS if there is one) / update (204; 404 if there is none).
+# All 8 fields are required by wanaka_profiles (empty strings are fine); other fields are dropped.
+P='{"firstname":"Ada","lastname":"Lovelace","email":"ada@example.com","cellphone":"","phone":"","gender":"","address":"","city":"London"}'
+curl -i -b jar.txt -X POST localhost:4000/api/profile -H 'content-type: application/json' -d "$P"
+curl -i -b jar.txt -X PUT  localhost:4000/api/profile -H 'content-type: application/json' -d "$P"
+```
+
+Note: these write to the developer's `wanaka_profiles` database.
+
+If wanaka_profiles answers 401 `TOKEN_EXPIRED` (or the JWT's `exp` has passed), the BFF ends the
+session: `401 {"error":"session_expired",...}` and the cookie is cleared. Any other 401 for a live
+token (e.g. `TOKEN_OUTDATED` when wanaka_authentication runs a build from before `token_use`, or
+`INVALID_TOKEN` when the JWT secrets differ) keeps the session and returns
+`502 {"error":"upstream_auth_rejected",...}`; restart/rebuild the services to fix the cause.
+
+In dev the real services are not health-probed (`start_health_checker: false`), so
+`/internal/lb/status` shows them `healthy` until requests fail.
+
+In simulator mode (`WANAKA_AUTH=sim`) the users nodes serve the same routes (GET/POST/PUT),
+keeping saved profiles in memory until `mix wanaka.sim` restarts. Without a saved one, subjects
+ending in `noprofile` have no profile (GET/PUT 404, POST creates) and others get a generated one
+(POST 409); subjects ending in `expired` get 401 `TOKEN_EXPIRED` (session ends) and in `outdated`
+401 `TOKEN_OUTDATED` (BFF answers 502, session kept). JSON-mode simulator logins are all
+`user-42`, who has a generated profile.

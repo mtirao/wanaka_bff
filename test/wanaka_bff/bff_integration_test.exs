@@ -322,4 +322,189 @@ defmodule WanakaBff.BffIntegrationTest do
     assert get_resp_header(failed, "x-cache") == []
     assert CacheStore.stats().entries == 0
   end
+
+  # Logs in like wanaka_authentication (Basic auth, JWT with `sub` = "tenant-<username>").
+  defp use_basic_auth(_context) do
+    previous = Application.get_env(:wanaka_bff, :auth)
+
+    Application.put_env(:wanaka_bff, :auth,
+      service: :auth,
+      login_path: "/api/wanaka/accounts/login",
+      credentials: :basic
+    )
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:wanaka_bff, :auth, previous),
+        else: Application.delete_env(:wanaka_bff, :auth)
+    end)
+  end
+
+  describe "Basic-auth login (wanaka_authentication style)" do
+    setup :use_basic_auth
+
+    defp basic_login(params) do
+      conn(:post, "/api/auth/login", Jason.encode!(params))
+      |> put_req_header("content-type", "application/json")
+      |> Endpoint.call(@endpoint_opts)
+    end
+
+    test "sends Basic credentials, keeps the accesstoken server-side, builds the user from the JWT" do
+      login = basic_login(%{username: "alice", password: "secret"})
+
+      assert login.status == 200
+      body = Jason.decode!(login.resp_body)
+      assert body["user"]["id"] == "tenant-alice"
+      assert body["user"]["sub"] == "tenant-alice"
+      assert body["user"]["username"] == "alice"
+      refute Map.has_key?(body, "accesstoken")
+
+      cookie = login.resp_cookies[AuthPlug.cookie_name()].value
+      me = authed(:get, "/api/auth/me", cookie)
+      assert me.status == 200
+      assert Jason.decode!(me.resp_body)["user"]["id"] == "tenant-alice"
+    end
+
+    test "uses `email` as the username when `username` is absent" do
+      login = basic_login(%{email: "bob@example.com", password: "secret"})
+
+      assert login.status == 200
+      assert Jason.decode!(login.resp_body)["user"]["username"] == "bob@example.com"
+    end
+
+    test "passes the auth service's 401 error envelope through" do
+      login = basic_login(%{username: "alice", password: "wrong"})
+
+      assert login.status == 401
+      assert Jason.decode!(login.resp_body)["errorCode"] == "INVALID_CREDENTIALS"
+      assert login.resp_cookies[AuthPlug.cookie_name()] == nil
+    end
+  end
+
+  describe "GET /api/profile (wanaka_profiles style, served by the simulated users nodes)" do
+    setup :use_basic_auth
+
+    defp login_cookie(username) do
+      login =
+        conn(:post, "/api/auth/login", Jason.encode!(%{username: username, password: "secret"}))
+        |> put_req_header("content-type", "application/json")
+        |> Endpoint.call(@endpoint_opts)
+
+      assert login.status == 200
+      login.resp_cookies[AuthPlug.cookie_name()].value
+    end
+
+    test "requires a session" do
+      assert (conn(:get, "/api/profile") |> Endpoint.call(@endpoint_opts)).status == 401
+    end
+
+    test "returns the profile of the session's JWT subject" do
+      resp = authed(:get, "/api/profile", login_cookie("alice"))
+
+      assert resp.status == 200
+      profile = Jason.decode!(resp.resp_body)
+      assert profile["firstname"] == "Alice"
+      assert profile["email"] == "alice@example.com"
+      assert [_backend] = get_resp_header(resp, "x-upstream-backend")
+    end
+
+    test "passes 404 PROFILE_NOT_FOUND through and keeps the session" do
+      cookie = login_cookie("noprofile")
+      resp = authed(:get, "/api/profile", cookie)
+
+      assert resp.status == 404
+      assert Jason.decode!(resp.resp_body)["errorCode"] == "PROFILE_NOT_FOUND"
+      assert authed(:get, "/api/auth/me", cookie).status == 200
+    end
+
+    test "an upstream 401 for a live token (e.g. TOKEN_OUTDATED) keeps the session: 502, no login loop" do
+      cookie = login_cookie("outdated")
+      resp = authed(:get, "/api/profile", cookie)
+
+      assert resp.status == 502
+      body = Jason.decode!(resp.resp_body)
+      assert body["error"] == "upstream_auth_rejected"
+      assert body["upstream"]["errorCode"] == "TOKEN_OUTDATED"
+      assert body["message"] =~ "TOKEN_OUTDATED"
+      assert resp.resp_cookies[AuthPlug.cookie_name()] == nil
+      assert authed(:get, "/api/auth/me", cookie).status == 200
+    end
+
+    test "an upstream 401 for an expired token ends the BFF session" do
+      cookie = login_cookie("expired")
+      resp = authed(:get, "/api/profile", cookie)
+
+      assert resp.status == 401
+      body = Jason.decode!(resp.resp_body)
+      assert body["error"] == "session_expired"
+      assert body["upstream"]["errorCode"] == "TOKEN_EXPIRED"
+      assert resp.resp_cookies[AuthPlug.cookie_name()].max_age == 0
+      assert authed(:get, "/api/auth/me", cookie).status == 401
+    end
+
+    @profile %{
+      "firstname" => "Grace",
+      "lastname" => "Hopper",
+      "email" => "grace@example.com",
+      "cellphone" => "+1 555 0199",
+      "phone" => "",
+      "gender" => "",
+      "address" => "2 Navy Way",
+      "city" => "Arlington"
+    }
+
+    defp write_profile(method, cookie, body) do
+      conn(method, "/api/profile", Jason.encode!(body))
+      |> put_req_header("content-type", "application/json")
+      |> put_req_cookie(AuthPlug.cookie_name(), cookie)
+      |> Endpoint.call(@endpoint_opts)
+    end
+
+    test "creates a profile for a user without one, then reads it back" do
+      cookie = login_cookie("create-#{System.unique_integer([:positive])}-noprofile")
+      assert authed(:get, "/api/profile", cookie).status == 404
+
+      # Extra fields are not forwarded (the simulator would still accept them).
+      assert write_profile(:post, cookie, Map.put(@profile, "role", "admin")).status == 204
+
+      resp = authed(:get, "/api/profile", cookie)
+      assert resp.status == 200
+      assert Jason.decode!(resp.resp_body) == @profile
+    end
+
+    test "create is 409 when the profile exists; update replaces it" do
+      cookie = login_cookie("update-#{System.unique_integer([:positive])}")
+
+      conflict = write_profile(:post, cookie, @profile)
+      assert conflict.status == 409
+      assert Jason.decode!(conflict.resp_body)["errorCode"] == "PROFILE_ALREADY_EXISTS"
+
+      assert write_profile(:put, cookie, @profile).status == 204
+      assert Jason.decode!(authed(:get, "/api/profile", cookie).resp_body)["firstname"] == "Grace"
+    end
+
+    test "update is 404 without a profile and 400 for an incomplete body" do
+      cookie = login_cookie("upd-#{System.unique_integer([:positive])}-noprofile")
+      assert write_profile(:put, cookie, @profile).status == 404
+
+      bad = write_profile(:post, cookie, Map.delete(@profile, "city"))
+      assert bad.status == 400
+      assert Jason.decode!(bad.resp_body)["errorCode"] == "INVALID_REQUEST_BODY"
+    end
+
+    test "writes require a session and an upstream 401 ends it" do
+      unauth =
+        conn(:put, "/api/profile", Jason.encode!(@profile))
+        |> put_req_header("content-type", "application/json")
+        |> Endpoint.call(@endpoint_opts)
+
+      assert unauth.status == 401
+
+      cookie = login_cookie("expired")
+      resp = write_profile(:put, cookie, @profile)
+      assert resp.status == 401
+      assert Jason.decode!(resp.resp_body)["error"] == "session_expired"
+      assert authed(:get, "/api/auth/me", cookie).status == 401
+    end
+  end
 end

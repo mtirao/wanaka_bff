@@ -6,6 +6,8 @@ defmodule WanakaBff.Router do
 
   use Plug.Router
 
+  require Logger
+
   alias WanakaBff.Auth.SessionStore
   alias WanakaBff.Cache.Store, as: CacheStore
   alias WanakaBff.LB.{Client, Pool}
@@ -24,12 +26,9 @@ defmodule WanakaBff.Router do
     login_path = Keyword.get(auth_cfg, :login_path, "/login")
 
     payload = normalize_body_params(conn.body_params)
-    req_headers = forward_request_id(conn, [{"content-type", "application/json"}])
+    {method, req_headers, req_body} = login_request(auth_cfg, payload, conn)
 
-    case Client.request(auth_service, :post, login_path,
-           headers: req_headers,
-           body: Jason.encode!(payload)
-         ) do
+    case Client.request(auth_service, method, login_path, headers: req_headers, body: req_body) do
       {:ok, %{status: status, body: resp_body, backend_id: backend_id}} when status in 200..299 ->
         with {:ok, decoded} <- Jason.decode(resp_body),
              {:ok, jwt} <- extract_jwt(decoded) do
@@ -60,15 +59,8 @@ defmodule WanakaBff.Router do
   end
 
   post "/api/auth/logout" do
-    case AuthPlug.user_id(conn.assigns[:current_user]) do
-      nil -> :ok
-      user_id -> CacheStore.invalidate_user(user_id)
-    end
-
-    SessionStore.delete_session(conn.assigns[:session_token])
-
     conn
-    |> delete_resp_cookie(AuthPlug.cookie_name(), AuthPlug.cookie_options(max_age: 0))
+    |> drop_session()
     |> send_json(200, %{ok: true})
   end
 
@@ -76,6 +68,26 @@ defmodule WanakaBff.Router do
     with_auth(conn, fn conn ->
       send_json(conn, 200, %{user: conn.assigns[:current_user]})
     end)
+  end
+
+  # The signed-in user's profile. The profiles service (wanaka_profiles:
+  # `/api/wanaka/profile/me`) identifies the user by the JWT's `sub`, so the BFF
+  # only forwards the session's bearer token (and, for writes, the profile
+  # fields). Upstream statuses pass through: GET 200 / 404 PROFILE_NOT_FOUND
+  # (no profile yet), POST (create) 204 / 409 PROFILE_ALREADY_EXISTS, PUT
+  # (update) 204 / 404, 400 INVALID_REQUEST_BODY. An upstream 401 means the
+  # stored JWT is no longer accepted (expired / issued before `token_use`), so
+  # the BFF session is ended too and the SPA is told to sign in again.
+  get "/api/profile" do
+    with_auth(conn, &profile_request(&1, :get, nil))
+  end
+
+  post "/api/profile" do
+    with_auth(conn, &profile_request(&1, :post, profile_body(&1)))
+  end
+
+  put "/api/profile" do
+    with_auth(conn, &profile_request(&1, :put, profile_body(&1)))
   end
 
   get "/api/bff/dashboard" do
@@ -130,6 +142,87 @@ defmodule WanakaBff.Router do
   end
 
   # --- Private Helpers ---
+
+  @profile_fields ~w(cellphone email firstname lastname phone gender address city)
+
+  # Only the profile fields are forwarded; anything else in the body is dropped.
+  defp profile_body(conn) do
+    conn.body_params |> normalize_body_params() |> Map.take(@profile_fields) |> Jason.encode!()
+  end
+
+  defp profile_request(conn, method, body) do
+    cfg = Application.get_env(:wanaka_bff, :profile, [])
+    service = Keyword.get(cfg, :service, :profiles)
+    path = Keyword.get(cfg, :path, "/api/wanaka/profile/me")
+
+    headers =
+      if body,
+        do: [{"content-type", "application/json"} | upstream_headers(conn)],
+        else: upstream_headers(conn)
+
+    case Client.request(service, method, path, headers: headers, body: body) do
+      {:ok, %{status: 401, body: resp_body}} ->
+        upstream = decode_json_or_raw(resp_body)
+
+        if session_token_expired?(conn, upstream) do
+          conn
+          |> drop_session()
+          |> send_json(401, %{
+            error: "session_expired",
+            message: "Your session has expired. Please sign in again.",
+            upstream: upstream
+          })
+        else
+          # The token is still within its lifetime but the service refuses it
+          # (e.g. TOKEN_OUTDATED from an auth service that predates `token_use`,
+          # or INVALID_TOKEN from a JWT secret mismatch). Signing in again would
+          # just get the same kind of token, so ending the session here locks the
+          # user out in a loop. Keep the session and report a gateway error.
+          code = upstream_error_code(upstream)
+
+          Logger.warning(
+            "#{service} rejected a live session token (#{code || "401"}); check that " <>
+              "wanaka_authentication and #{service} are current and share the JWT secret"
+          )
+
+          send_json(conn, 502, %{
+            error: "upstream_auth_rejected",
+            service: Atom.to_string(service),
+            message:
+              "The #{service} service rejected your session token (#{code || "401"}). " <>
+                "Signing out and in again may help; if not, the services' auth setup needs fixing.",
+            upstream: upstream
+          })
+        end
+
+      result ->
+        send_upstream(conn, service, result, nil)
+    end
+  end
+
+  # The session really is over when the upstream says the token expired, or
+  # the JWT's own `exp` claim is in the past.
+  defp session_token_expired?(conn, upstream) do
+    upstream_error_code(upstream) == "TOKEN_EXPIRED" or
+      case decode_jwt_claims(conn.assigns[:upstream_jwt] || "") do
+        {:ok, %{"exp" => exp}} when is_integer(exp) -> exp <= System.os_time(:second)
+        _ -> false
+      end
+  end
+
+  defp upstream_error_code(%{"errorCode" => code}) when is_binary(code), do: code
+  defp upstream_error_code(_), do: nil
+
+  # Deletes the server-side session and the user's cached entries, and clears the cookie.
+  defp drop_session(conn) do
+    case AuthPlug.user_id(conn.assigns[:current_user]) do
+      nil -> :ok
+      user_id -> CacheStore.invalidate_user(user_id)
+    end
+
+    SessionStore.delete_session(conn.assigns[:session_token])
+    delete_resp_cookie(conn, AuthPlug.cookie_name(), AuthPlug.cookie_options(max_age: 0))
+  end
 
   defp with_auth(conn, fun) do
     case AuthPlug.require_auth(conn, []) do
@@ -347,20 +440,61 @@ defmodule WanakaBff.Router do
   defp normalize_body_params(params) when is_map(params), do: params
   defp normalize_body_params(_), do: %{}
 
+  # How credentials reach the auth service (`auth: [credentials: ...]`):
+  #   :json  (default) POST login_path with the JSON body as received
+  #   :basic GET login_path with `Authorization: Basic base64(username:password)`
+  #          (wanaka_authentication's `GET /api/wanaka/accounts/login`)
+  defp login_request(auth_cfg, payload, conn) do
+    case Keyword.get(auth_cfg, :credentials, :json) do
+      :basic ->
+        basic = Base.encode64(login_username(payload) <> ":" <> string_param(payload["password"]))
+
+        headers =
+          forward_request_id(conn, [
+            {"authorization", "Basic " <> basic},
+            {"accept", "application/json"}
+          ])
+
+        {:get, headers, nil}
+
+      :json ->
+        {:post, forward_request_id(conn, [{"content-type", "application/json"}]),
+         Jason.encode!(payload)}
+    end
+  end
+
+  defp login_username(payload),
+    do: string_param(payload["username"]) |> blank_to(string_param(payload["email"]))
+
+  defp string_param(value) when is_binary(value), do: value
+  defp string_param(_), do: ""
+
+  defp blank_to("", fallback), do: fallback
+  defp blank_to(value, _fallback), do: value
+
   defp extract_jwt(%{"token" => token}) when is_binary(token) and token != "", do: {:ok, token}
 
   defp extract_jwt(%{"access_token" => token}) when is_binary(token) and token != "",
     do: {:ok, token}
 
   defp extract_jwt(%{"jwt" => token}) when is_binary(token) and token != "", do: {:ok, token}
+
+  # wanaka_authentication: {"accesstoken", "tokentype", "refreshtoken"}
+  defp extract_jwt(%{"accesstoken" => token}) when is_binary(token) and token != "",
+    do: {:ok, token}
+
   defp extract_jwt(_), do: {:error, :missing_jwt}
 
   defp extract_user(%{"user" => user}, _jwt, _payload) when is_map(user), do: user
 
   defp extract_user(_decoded, jwt, payload) do
     case decode_jwt_claims(jwt) do
+      # Claims-only responses (e.g. wanaka_authentication: aud/sub/exp) carry no
+      # profile, so the user is the token subject plus the name used to log in.
       {:ok, claims} ->
         claims
+        |> Map.put_new("id", claims["sub"])
+        |> Map.put_new("username", blank_to(login_username(payload), nil))
 
       :error ->
         %{

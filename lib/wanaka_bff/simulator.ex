@@ -42,13 +42,16 @@ defmodule WanakaBff.Simulator do
     @moduledoc false
     use Plug.Router
 
-    plug Plug.Parsers,
+    alias WanakaBff.Simulator.ProfileStore
+
+    plug(Plug.Parsers,
       parsers: [:json],
       pass: ["application/json"],
       json_decoder: Jason
+    )
 
-    plug :match
-    plug :dispatch
+    plug(:match)
+    plug(:dispatch)
 
     @impl true
     def init(opts), do: opts
@@ -90,7 +93,8 @@ defmodule WanakaBff.Simulator do
         username = conn.body_params["username"] || conn.body_params["email"]
         password = conn.body_params["password"]
 
-        if is_binary(username) and username != "" and is_binary(password) and password not in ["", "wrong"] do
+        if is_binary(username) and username != "" and is_binary(password) and
+             password not in ["", "wrong"] do
           user = %{"id" => "user-42", "username" => username, "role" => "member"}
           jwt = build_mock_jwt(user)
 
@@ -103,6 +107,88 @@ defmodule WanakaBff.Simulator do
           send_json(conn, 401, %{error: "invalid_credentials", served_by: state.id})
         end
       end
+    end
+
+    # Mirrors wanaka_authentication's login: HTTP Basic credentials in, a JWT
+    # with only aud/sub/exp claims out, errors in its {errorCode, ...} envelope.
+    get "/api/wanaka/accounts/login" do
+      state = NodeState.bump_requests(conn.assigns.sim_agent)
+      maybe_delay(conn, state)
+
+      with false <- state.fail_requests,
+           ["Basic " <> encoded] <- get_req_header(conn, "authorization"),
+           {:ok, decoded} <- Base.decode64(encoded),
+           [username, password] when username != "" and password not in ["", "wrong"] <-
+             String.split(decoded, ":", parts: 2) do
+        claims = %{
+          "aud" => "client_credentials",
+          "sub" => "tenant-" <> username,
+          "exp" => System.os_time(:second) + 864_000
+        }
+
+        send_json(conn, 200, %{
+          accesstoken: build_mock_jwt(claims),
+          tokentype: "JWT",
+          refreshtoken: ""
+        })
+      else
+        true ->
+          send_json(conn, 503, %{error: "simulated_failure", node: state.id})
+
+        _ ->
+          send_json(conn, 401, %{
+            errorCode: "INVALID_CREDENTIALS",
+            errorMessage: "Username or password is incorrect.",
+            errorDetails: nil
+          })
+      end
+    end
+
+    # Mirrors wanaka_profiles' `/api/wanaka/profile/me` for the bearer token's
+    # `sub`: GET (200 / 404), POST create (204 / 409 PROFILE_ALREADY_EXISTS),
+    # PUT update (204 / 404). Saved profiles live in `ProfileStore`, shared by
+    # all simulated nodes. Without a saved one, subjects ending in "noprofile"
+    # have none and others get a generated profile; subjects ending in
+    # "expired" always get 401 TOKEN_EXPIRED and in "outdated" 401 TOKEN_OUTDATED.
+    get "/api/wanaka/profile/me" do
+      with_profile_subject(conn, fn conn, sub ->
+        case ProfileStore.get(sub) do
+          nil -> send_profile_not_found(conn)
+          profile -> send_json(conn, 200, profile)
+        end
+      end)
+    end
+
+    post "/api/wanaka/profile/me" do
+      with_profile_subject(conn, fn conn, sub ->
+        with {:ok, profile} <- profile_body(conn),
+             :ok <- ProfileStore.create(sub, profile) do
+          send_resp(conn, 204, "")
+        else
+          :invalid ->
+            send_invalid_profile_body(conn)
+
+          :exists ->
+            send_api_error(
+              conn,
+              409,
+              "PROFILE_ALREADY_EXISTS",
+              "A profile already exists for this user."
+            )
+        end
+      end)
+    end
+
+    put "/api/wanaka/profile/me" do
+      with_profile_subject(conn, fn conn, sub ->
+        with {:ok, profile} <- profile_body(conn),
+             :ok <- ProfileStore.update(sub, profile) do
+          send_resp(conn, 204, "")
+        else
+          :invalid -> send_invalid_profile_body(conn)
+          :not_found -> send_profile_not_found(conn)
+        end
+      end)
     end
 
     get "/profile" do
@@ -176,6 +262,53 @@ defmodule WanakaBff.Simulator do
       end
     end
 
+    @profile_fields ~w(cellphone email firstname lastname phone gender address city)
+
+    defp with_profile_subject(conn, fun) do
+      with_sim_checks(conn, fn conn, _state ->
+        claims = decode_bearer_claims(conn)
+        sub = claims["sub"] || claims["id"]
+
+        cond do
+          not is_binary(sub) ->
+            send_api_error(conn, 401, "MISSING_TOKEN", "A bearer token is required.")
+
+          String.ends_with?(sub, "expired") ->
+            send_api_error(conn, 401, "TOKEN_EXPIRED", "The bearer token has expired.")
+
+          String.ends_with?(sub, "outdated") ->
+            send_api_error(conn, 401, "TOKEN_OUTDATED", "Log in again.")
+
+          true ->
+            fun.(conn, sub)
+        end
+      end)
+    end
+
+    # Like the real service: every field is required and must be a string.
+    defp profile_body(conn) do
+      params = conn.body_params
+
+      if is_map(params) and Enum.all?(@profile_fields, &is_binary(params[&1])),
+        do: {:ok, Map.take(params, @profile_fields)},
+        else: :invalid
+    end
+
+    defp send_profile_not_found(conn),
+      do: send_api_error(conn, 404, "PROFILE_NOT_FOUND", "Profile not found.")
+
+    defp send_invalid_profile_body(conn),
+      do:
+        send_api_error(
+          conn,
+          400,
+          "INVALID_REQUEST_BODY",
+          "The request body is not a valid profile."
+        )
+
+    defp send_api_error(conn, status, code, message),
+      do: send_json(conn, status, %{errorCode: code, errorMessage: message, errorDetails: nil})
+
     defp decode_bearer_claims(conn) do
       with ["Bearer " <> jwt | _] <- get_req_header(conn, "authorization"),
            [_, payload_b64, _] <- String.split(jwt, "."),
@@ -208,7 +341,9 @@ defmodule WanakaBff.Simulator do
     defp maybe_put_bool(map, key, val) when is_boolean(val), do: Map.put(map, key, val)
     defp maybe_put_bool(map, _key, _val), do: map
 
-    defp maybe_put_int(map, key, val) when is_integer(val) and val >= 0, do: Map.put(map, key, val)
+    defp maybe_put_int(map, key, val) when is_integer(val) and val >= 0,
+      do: Map.put(map, key, val)
+
     defp maybe_put_int(map, _key, _val), do: map
 
     defp send_json(conn, status, data) do
@@ -294,12 +429,69 @@ defmodule WanakaBff.Simulator do
   @doc """
   Starts all nodes configured under `:wanaka_bff, :services`.
   """
+  defmodule ProfileStore do
+    @moduledoc """
+    Profiles saved through the simulated profile routes, shared by all simulated
+    nodes. Started on first use and not linked, so it outlives request processes.
+    """
+
+    def get(sub), do: call(&Map.get_lazy(&1, sub, fn -> default(sub) end))
+
+    def create(sub, profile) do
+      update_store(fn store ->
+        if Map.get_lazy(store, sub, fn -> default(sub) end),
+          do: {:exists, store},
+          else: {:ok, Map.put(store, sub, profile)}
+      end)
+    end
+
+    def update(sub, profile) do
+      update_store(fn store ->
+        if Map.get_lazy(store, sub, fn -> default(sub) end),
+          do: {:ok, Map.put(store, sub, profile)},
+          else: {:not_found, store}
+      end)
+    end
+
+    defp default(sub) do
+      if String.ends_with?(sub, "noprofile") do
+        nil
+      else
+        name = sub |> String.replace_prefix("tenant-", "") |> String.capitalize()
+
+        %{
+          "cellphone" => "+1 555 0100",
+          "email" => String.downcase(name) <> "@example.com",
+          "firstname" => name,
+          "lastname" => "Example",
+          "phone" => "",
+          "gender" => "",
+          "address" => "1 Main St",
+          "city" => "Springfield"
+        }
+      end
+    end
+
+    defp call(fun), do: Agent.get(ensure_started(), fun)
+    defp update_store(fun), do: Agent.get_and_update(ensure_started(), fun)
+
+    defp ensure_started do
+      case Agent.start(fn -> %{} end, name: __MODULE__) do
+        {:ok, pid} -> pid
+        {:error, {:already_started, pid}} -> pid
+      end
+    end
+  end
+
   @spec start_configured_cluster() :: [map()]
   def start_configured_cluster do
     services = Application.get_env(:wanaka_bff, :services, [])
 
+    # Nodes marked `external: true` are real services (e.g. wanaka_authentication
+    # on :3001); they are not simulated.
     for {service, opts} <- services,
-        node <- Keyword.get(opts, :nodes, []) do
+        node <- Keyword.get(opts, :nodes, []),
+        not Map.get(node, :external, false) do
       uri = URI.parse(node.base_url)
       {:ok, started} = start_node(id: node.id, service: service, port: uri.port)
       started
