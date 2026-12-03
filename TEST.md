@@ -386,3 +386,20 @@ ending in `noprofile` have no profile (GET/PUT 404, POST creates) and others get
 (POST 409); subjects ending in `expired` get 401 `TOKEN_EXPIRED` (session ends) and in `outdated`
 401 `TOKEN_OUTDATED` (BFF answers 502, session kept). JSON-mode simulator logins are all
 `user-42`, who has a generated profile.
+
+### Financial data (wanaka_financial on :3003)
+
+```bash
+curl -i localhost:4000/api/assets                               # 401 without a session
+curl -s -b jar.txt localhost:4000/api/assets                    # [] for a new user
+curl -s -b jar.txt -X POST localhost:4000/api/expenses -H 'content-type: application/json' \
+  -d '{"date":"2026-12-01","amount":12.5,"currency":"USD","category":"transportation","description":"Uber"}'
+curl -s -b jar.txt 'localhost:4000/api/expenses?from=2026-12-01&to=2026-12-31'
+curl -s -b jar.txt -X PUT localhost:4000/api/preferences -H 'content-type: application/json' -d '{"baseCurrency":"EUR"}'
+curl -s -b jar.txt 'localhost:4000/api/fx/rates?base=EUR'
+curl -s -b jar.txt 'localhost:4000/api/net-worth?currency=USD' | python3 -m json.tool
+```
+
+These write to the developer's `wanaka_financial` database. In simulator mode the financial node
+serves fixed sample assets/valuations (net worth −108,306.52 USD, `missingRates: ["XYZ"]`) and
+echoes writes.

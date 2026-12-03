@@ -10,6 +10,7 @@ defmodule WanakaBff.Router do
 
   alias WanakaBff.Auth.SessionStore
   alias WanakaBff.Cache.Store, as: CacheStore
+  alias WanakaBff.{Fx, NetWorth}
   alias WanakaBff.LB.{Client, Pool}
   alias WanakaBff.Middleware.{AuthPlug, RateLimiter}
 
@@ -90,6 +91,80 @@ defmodule WanakaBff.Router do
     with_auth(conn, &profile_request(&1, :put, profile_body(&1)))
   end
 
+  # --- Financial data: wanaka_financial (assets/debts, valuations, expenses,
+  # preferences). The SPA's paths are kept; the BFF prefixes them with
+  # /api/wanaka and forwards method, query string, JSON body and the session
+  # JWT (the service scopes every row to the JWT's `sub`). Upstream statuses
+  # and bodies pass through; 401 handling as for the profile.
+  match "/api/assets" do
+    financial_proxy(conn, "/api/wanaka/assets")
+  end
+
+  match "/api/assets/*rest" do
+    financial_proxy(conn, "/api/wanaka/assets/" <> Enum.join(rest, "/"))
+  end
+
+  match "/api/expenses" do
+    financial_proxy(conn, "/api/wanaka/expenses")
+  end
+
+  match "/api/expenses/*rest" do
+    financial_proxy(conn, "/api/wanaka/expenses/" <> Enum.join(rest, "/"))
+  end
+
+  match "/api/preferences" do
+    financial_proxy(conn, "/api/wanaka/preferences")
+  end
+
+  # Exchange rates for ?base= (default USD): configured sample rates (WanakaBff.Fx).
+  get "/api/fx/rates" do
+    with_auth(conn, fn conn ->
+      conn = fetch_query_params(conn)
+      send_json(conn, 200, Fx.rates(conn.query_params["base"] || "USD"))
+    end)
+  end
+
+  # Net-worth summary in ?currency= (default USD), aggregated here from the
+  # user's assets and all their valuations (two concurrent calls).
+  get "/api/net-worth" do
+    with_auth(conn, fn conn ->
+      conn = fetch_query_params(conn)
+      currency = conn.query_params["currency"] || "USD"
+      service = financial_service()
+      headers = upstream_headers(conn)
+
+      [assets, valuations] =
+        ["/api/wanaka/assets", "/api/wanaka/valuations"]
+        |> Enum.map(fn path ->
+          Task.async(fn -> Client.request(service, :get, path, headers: headers) end)
+        end)
+        |> Task.await_many(10_000)
+
+      case {assets, valuations} do
+        {{:ok, %{status: 200, body: assets_body}}, {:ok, %{status: 200, body: valuations_body}}} ->
+          case {Jason.decode(assets_body), Jason.decode(valuations_body)} do
+            {{:ok, asset_list}, {:ok, valuation_list}}
+            when is_list(asset_list) and is_list(valuation_list) ->
+              send_json(
+                conn,
+                200,
+                NetWorth.summarize(asset_list, valuation_list, currency, Fx.rates(currency))
+              )
+
+            _ ->
+              send_json(conn, 502, %{
+                error: "invalid_upstream_response",
+                service: Atom.to_string(service)
+              })
+          end
+
+        _ ->
+          # the first failed call (non-200 or transport error) decides the response
+          send_user_upstream(conn, service, first_failure(assets, valuations))
+      end
+    end)
+  end
+
   get "/api/bff/dashboard" do
     with_auth(conn, fn conn ->
       user_id = AuthPlug.user_id(conn.assigns[:current_user]) || "anonymous"
@@ -160,45 +235,50 @@ defmodule WanakaBff.Router do
         do: [{"content-type", "application/json"} | upstream_headers(conn)],
         else: upstream_headers(conn)
 
-    case Client.request(service, method, path, headers: headers, body: body) do
-      {:ok, %{status: 401, body: resp_body}} ->
-        upstream = decode_json_or_raw(resp_body)
+    send_user_upstream(
+      conn,
+      service,
+      Client.request(service, method, path, headers: headers, body: body)
+    )
+  end
 
-        if session_token_expired?(conn, upstream) do
-          conn
-          |> drop_session()
-          |> send_json(401, %{
-            error: "session_expired",
-            message: "Your session has expired. Please sign in again.",
-            upstream: upstream
-          })
-        else
-          # The token is still within its lifetime but the service refuses it
-          # (e.g. TOKEN_OUTDATED from an auth service that predates `token_use`,
-          # or INVALID_TOKEN from a JWT secret mismatch). Signing in again would
-          # just get the same kind of token, so ending the session here locks the
-          # user out in a loop. Keep the session and report a gateway error.
-          code = upstream_error_code(upstream)
+  # Sends an upstream response for a call made with the session's JWT. A 401
+  # ends the session only when the token really expired; any other 401 for a
+  # live token (e.g. TOKEN_OUTDATED from an auth service that predates
+  # `token_use`, or INVALID_TOKEN from a JWT secret mismatch) keeps the session
+  # and becomes 502 upstream_auth_rejected — signing in again would just get the
+  # same kind of token, so ending the session would lock the user out in a loop.
+  defp send_user_upstream(conn, service, {:ok, %{status: 401, body: resp_body}}) do
+    upstream = decode_json_or_raw(resp_body)
 
-          Logger.warning(
-            "#{service} rejected a live session token (#{code || "401"}); check that " <>
-              "wanaka_authentication and #{service} are current and share the JWT secret"
-          )
+    if session_token_expired?(conn, upstream) do
+      conn
+      |> drop_session()
+      |> send_json(401, %{
+        error: "session_expired",
+        message: "Your session has expired. Please sign in again.",
+        upstream: upstream
+      })
+    else
+      code = upstream_error_code(upstream)
 
-          send_json(conn, 502, %{
-            error: "upstream_auth_rejected",
-            service: Atom.to_string(service),
-            message:
-              "The #{service} service rejected your session token (#{code || "401"}). " <>
-                "Signing out and in again may help; if not, the services' auth setup needs fixing.",
-            upstream: upstream
-          })
-        end
+      Logger.warning(
+        "#{service} rejected a live session token (#{code || "401"}); check that " <>
+          "wanaka_authentication and #{service} are current and share the JWT secret"
+      )
 
-      result ->
-        send_upstream(conn, service, result, nil)
+      send_json(conn, 502, %{
+        error: "upstream_auth_rejected",
+        service: Atom.to_string(service),
+        message:
+          "The #{service} service rejected your session token (#{code || "401"}). " <>
+            "Signing out and in again may help; if not, the services' auth setup needs fixing.",
+        upstream: upstream
+      })
     end
   end
+
+  defp send_user_upstream(conn, service, result), do: send_upstream(conn, service, result, nil)
 
   # The session really is over when the upstream says the token expired, or
   # the JWT's own `exp` claim is in the past.
@@ -212,6 +292,43 @@ defmodule WanakaBff.Router do
 
   defp upstream_error_code(%{"errorCode" => code}) when is_binary(code), do: code
   defp upstream_error_code(_), do: nil
+
+  defp financial_service do
+    :wanaka_bff |> Application.get_env(:finance, []) |> Keyword.get(:service, :financial)
+  end
+
+  defp financial_proxy(conn, upstream_path) do
+    with_auth(conn, fn conn ->
+      case method_to_atom(conn.method) do
+        {:ok, method} ->
+          service = financial_service()
+
+          # Writes always carry a JSON body ({} when empty) so PATCH {} stays valid upstream.
+          {headers, body} =
+            if method in [:post, :put, :patch] do
+              {[{"content-type", "application/json"} | upstream_headers(conn)],
+               conn.body_params |> normalize_body_params() |> Jason.encode!()}
+            else
+              {upstream_headers(conn), nil}
+            end
+
+          result =
+            Client.request(service, method, upstream_path,
+              headers: headers,
+              body: body,
+              query: conn.query_string
+            )
+
+          send_user_upstream(conn, service, result)
+
+        {:error, :unsupported_method} ->
+          send_json(conn, 405, %{error: "method_not_allowed"})
+      end
+    end)
+  end
+
+  defp first_failure({:ok, %{status: 200}}, other), do: other
+  defp first_failure(failure, _other), do: failure
 
   # Deletes the server-side session and the user's cached entries, and clears the cookie.
   defp drop_session(conn) do

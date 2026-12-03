@@ -507,4 +507,146 @@ defmodule WanakaBff.BffIntegrationTest do
       assert authed(:get, "/api/auth/me", cookie).status == 401
     end
   end
+
+  describe "financial routes (wanaka_financial style, simulated node)" do
+    setup :use_basic_auth
+
+    setup do
+      {:ok, fin} = Simulator.start_node(id: "financial-1", service: :financial, port: 0)
+
+      :ok =
+        Pool.register_service(:financial,
+          start_health_checker: false,
+          nodes: [%{id: fin.id, base_url: fin.base_url}]
+        )
+
+      on_exit(fn ->
+        Pool.unregister_service(:financial)
+        Simulator.stop_node(fin)
+      end)
+    end
+
+    defp send_json_req(method, path, cookie, body) do
+      conn(method, path, Jason.encode!(body))
+      |> put_req_header("content-type", "application/json")
+      |> put_req_cookie(AuthPlug.cookie_name(), cookie)
+      |> Endpoint.call(@endpoint_opts)
+    end
+
+    test "every financial route requires a session" do
+      for {method, path} <- [
+            get: "/api/assets",
+            post: "/api/expenses",
+            get: "/api/preferences",
+            get: "/api/net-worth",
+            get: "/api/fx/rates"
+          ] do
+        assert (conn(method, path) |> Endpoint.call(@endpoint_opts)).status == 401,
+               "#{method} #{path}"
+      end
+    end
+
+    test "proxies method, path, query and JSON body under /api/wanaka with the session identity" do
+      cookie = login_cookie("alice")
+
+      echo = send_json_req(:post, "/api/expenses", cookie, %{amount: 12.5, category: "dining"})
+      body = Jason.decode!(echo.resp_body)
+      assert echo.status == 200
+      assert body["method"] == "POST"
+      assert body["path"] == "/api/wanaka/expenses"
+      assert body["body"] == %{"amount" => 12.5, "category" => "dining"}
+      assert body["forwarded_user"]["id"] == "tenant-alice"
+
+      patch =
+        Jason.decode!(
+          send_json_req(:patch, "/api/assets/a1/valuations/v9", cookie, %{}).resp_body
+        )
+
+      assert {patch["method"], patch["path"], patch["body"]} ==
+               {"PATCH", "/api/wanaka/assets/a1/valuations/v9", %{}}
+
+      query =
+        Jason.decode!(
+          authed(:get, "/api/expenses?from=2026-11-01&to=2026-11-30", cookie).resp_body
+        )
+
+      assert {query["path"], query["query"]} ==
+               {"/api/wanaka/expenses", "from=2026-11-01&to=2026-11-30"}
+
+      assert Jason.decode!(authed(:delete, "/api/expenses/e1", cookie).resp_body)["method"] ==
+               "DELETE"
+
+      assert Jason.decode!(
+               send_json_req(:put, "/api/preferences", cookie, %{baseCurrency: "EUR"}).resp_body
+             )["path"] == "/api/wanaka/preferences"
+    end
+
+    test "net worth is aggregated from assets + valuations, converted, with missing rates" do
+      resp = authed(:get, "/api/net-worth?currency=USD", login_cookie("alice"))
+      assert resp.status == 200
+      nw = Jason.decode!(resp.resp_body)
+
+      # assets: 17650 USD + 12000 EUR / 0.92; debts: 139000 USD; the XYZ item has no rate
+      assert nw["totalAssets"] == 30693.48
+      assert nw["totalLiabilities"] == 139_000.0
+      assert nw["netWorth"] == -108_306.52
+      assert {nw["assetCount"], nw["liabilityCount"]} == {2, 1}
+      assert nw["missingRates"] == ["XYZ"]
+      assert nw["asOf"] == "2026-11-20"
+
+      assert hd(nw["byCategory"]) == %{
+               "kind" => "liability",
+               "category" => "mortgage",
+               "value" => 139_000.0,
+               "count" => 1
+             }
+
+      assert Enum.map(nw["history"], & &1["date"]) == [
+               "2025-06-15",
+               "2025-09-01",
+               "2026-09-01",
+               "2026-11-01",
+               "2026-11-20"
+             ]
+
+      # on 2025-09-01 the car still counts at its 2025-06-15 value
+      assert Enum.at(nw["history"], 1) == %{
+               "date" => "2025-09-01",
+               "assets" => 31869.57,
+               "liabilities" => 150_000.0,
+               "netWorth" => -118_130.43
+             }
+
+      assert nw["fx"]["source"] == "Sample rates (BFF config)"
+    end
+
+    test "net worth in another currency and fx rates re-based" do
+      cookie = login_cookie("alice")
+      eur = Jason.decode!(authed(:get, "/api/net-worth?currency=EUR", cookie).resp_body)
+      assert eur["currency"] == "EUR"
+      assert eur["totalAssets"] == 28238.0
+
+      fx = Jason.decode!(authed(:get, "/api/fx/rates?base=EUR", cookie).resp_body)
+      assert fx["base"] == "EUR"
+      assert fx["rates"]["EUR"] == 1.0
+      assert_in_delta fx["rates"]["USD"], 1 / 0.92, 1.0e-9
+
+      assert Jason.decode!(authed(:get, "/api/fx/rates?base=ZZZ", cookie).resp_body)["rates"] ==
+               %{}
+    end
+
+    test "upstream 401: expired token ends the session, outdated token keeps it (502)" do
+      expired = login_cookie("expired")
+      resp = authed(:get, "/api/assets", expired)
+      assert resp.status == 401
+      assert Jason.decode!(resp.resp_body)["error"] == "session_expired"
+      assert authed(:get, "/api/auth/me", expired).status == 401
+
+      outdated = login_cookie("outdated")
+      resp = authed(:get, "/api/net-worth", outdated)
+      assert resp.status == 502
+      assert Jason.decode!(resp.resp_body)["error"] == "upstream_auth_rejected"
+      assert authed(:get, "/api/auth/me", outdated).status == 200
+    end
+  end
 end

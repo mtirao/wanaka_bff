@@ -44,6 +44,98 @@ defmodule WanakaBff.Simulator do
 
     alias WanakaBff.Simulator.ProfileStore
 
+    # Sample wanaka_financial data served by the simulated financial node.
+    @sim_assets [
+      %{
+        "id" => "a-car",
+        "kind" => "asset",
+        "name" => "Car",
+        "category" => "vehicle",
+        "currency" => "USD",
+        "currentValue" => 17650,
+        "currentValueDate" => "2026-11-20"
+      },
+      %{
+        "id" => "a-eur",
+        "kind" => "asset",
+        "name" => "Euro savings",
+        "category" => "bank_account",
+        "currency" => "EUR",
+        "currentValue" => 12000,
+        "currentValueDate" => "2026-09-01"
+      },
+      %{
+        "id" => "a-mtg",
+        "kind" => "liability",
+        "name" => "Mortgage",
+        "category" => "mortgage",
+        "currency" => "USD",
+        "currentValue" => 139_000,
+        "currentValueDate" => "2026-11-01"
+      },
+      %{
+        "id" => "a-xyz",
+        "kind" => "asset",
+        "name" => "Odd coin",
+        "category" => "other",
+        "currency" => "XYZ",
+        "currentValue" => 500,
+        "currentValueDate" => "2026-01-01"
+      }
+    ]
+
+    @sim_valuations [
+      %{
+        "id" => "v1",
+        "assetId" => "a-car",
+        "value" => 17650,
+        "valuedAt" => "2026-11-20",
+        "createdAt" => "2026-11-20T10:00:00Z"
+      },
+      %{
+        "id" => "v2",
+        "assetId" => "a-car",
+        "value" => 21000,
+        "valuedAt" => "2025-06-15",
+        "createdAt" => "2025-06-15T10:00:00Z"
+      },
+      %{
+        "id" => "v3",
+        "assetId" => "a-eur",
+        "value" => 12000,
+        "valuedAt" => "2026-09-01",
+        "createdAt" => "2026-09-01T10:00:00Z"
+      },
+      %{
+        "id" => "v4",
+        "assetId" => "a-eur",
+        "value" => 10000,
+        "valuedAt" => "2025-09-01",
+        "createdAt" => "2025-09-01T10:00:00Z"
+      },
+      %{
+        "id" => "v5",
+        "assetId" => "a-mtg",
+        "value" => 139_000,
+        "valuedAt" => "2026-11-01",
+        "createdAt" => "2026-11-01T10:00:00Z"
+      },
+      %{
+        "id" => "v6",
+        "assetId" => "a-mtg",
+        "value" => 150_000,
+        "valuedAt" => "2025-06-15",
+        "createdAt" => "2025-06-15T10:00:00Z"
+      },
+      %{
+        "id" => "v7",
+        "assetId" => "a-xyz",
+        "value" => 500,
+        "valuedAt" => "2026-01-01",
+        "createdAt" => "2026-01-01T10:00:00Z"
+      }
+    ]
+
     plug(Plug.Parsers,
       parsers: [:json],
       pass: ["application/json"],
@@ -191,6 +283,16 @@ defmodule WanakaBff.Simulator do
       end)
     end
 
+    # Read-only stand-in for wanaka_financial's list routes (the net-worth
+    # summary's inputs). Writes fall through to the echo route below.
+    get "/api/wanaka/assets" do
+      with_profile_subject(conn, fn conn, _sub -> send_json(conn, 200, @sim_assets) end)
+    end
+
+    get "/api/wanaka/valuations" do
+      with_profile_subject(conn, fn conn, _sub -> send_json(conn, 200, @sim_valuations) end)
+    end
+
     get "/profile" do
       with_sim_checks(conn, fn conn, state ->
         user = decode_bearer_claims(conn)
@@ -229,6 +331,7 @@ defmodule WanakaBff.Simulator do
           method: conn.method,
           path: conn.request_path,
           query: conn.query_string,
+          body: conn.body_params,
           request_count: state.request_count,
           forwarded_user: %{
             id: conn |> get_req_header("x-user-id") |> List.first(),

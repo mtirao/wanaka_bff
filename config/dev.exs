@@ -16,8 +16,12 @@ config :wanaka_bff, port: String.to_integer(System.get_env("PORT", "4000"))
 # `GET /api/wanaka/profile/me` for the JWT's `sub`. It only accepts JWTs from
 # wanaka_authentication, so it is switched together with auth.
 #
-# Set WANAKA_AUTH=sim to use the simulated auth nodes (4101/4102) and the
-# simulated profile route on the users nodes instead.
+# Financial: the real wanaka_financial service (see `financial` below); it also
+# only accepts real auth JWTs.
+#
+# Set WANAKA_AUTH=sim to use the simulated auth nodes (4101/4102), the
+# simulated profile route on the users nodes and the simulated financial node
+# (4401, read-only sample data) instead.
 if System.get_env("WANAKA_AUTH") != "sim" do
   config :wanaka_bff,
     profile: [service: :profiles, path: "/api/wanaka/profile/me"],
@@ -39,6 +43,21 @@ if System.get_env("WANAKA_AUTH") != "sim" do
           %{
             id: "wanaka-auth-1",
             base_url: System.get_env("WANAKA_AUTH_URL", "http://127.0.0.1:3001"),
+            weight: 1,
+            external: true
+          }
+        ]
+      ],
+      # wanaka_financial (Haskell, default http://127.0.0.1:3003, override with
+      # WANAKA_FINANCIAL_URL): assets/debts, valuations, expenses, preferences.
+      financial: [
+        strategy: WanakaBff.LB.Strategy.RoundRobin,
+        start_health_checker: false,
+        health_path: "/api/wanaka/openapi.json",
+        nodes: [
+          %{
+            id: "wanaka-financial-1",
+            base_url: System.get_env("WANAKA_FINANCIAL_URL", "http://127.0.0.1:3003"),
             weight: 1,
             external: true
           }

@@ -35,6 +35,26 @@ config :wanaka_bff,
     service: :users,
     path: "/api/wanaka/profile/me"
   ],
+  # /api/assets, /api/expenses, /api/preferences and /api/net-worth are served
+  # from this service (wanaka_financial in dev; a simulated node otherwise).
+  finance: [service: :financial],
+  # Exchange rates for /api/fx/rates and the net-worth summary: units of each
+  # currency per 1 USD. Fixed sample values, NOT market data.
+  fx: [
+    source: "Sample rates (BFF config)",
+    per_usd: %{
+      "USD" => 1.0,
+      "EUR" => 0.92,
+      "GBP" => 0.79,
+      "ARS" => 1050.0,
+      "BRL" => 5.4,
+      "MXN" => 18.5,
+      "CAD" => 1.38,
+      "AUD" => 1.52,
+      "CHF" => 0.88,
+      "JPY" => 150.0
+    }
+  ],
   lb: [
     default_strategy: WanakaBff.LB.Strategy.RoundRobin,
     health_check_interval_ms: 5_000,
@@ -67,6 +87,14 @@ config :wanaka_bff,
       nodes: [
         %{id: "users-1", base_url: "http://127.0.0.1:4201", weight: 1},
         %{id: "users-2", base_url: "http://127.0.0.1:4202", weight: 1}
+      ]
+    ],
+    # Simulated wanaka_financial: read-only sample assets/valuations (see Simulator).
+    financial: [
+      strategy: WanakaBff.LB.Strategy.RoundRobin,
+      health_path: "/health",
+      nodes: [
+        %{id: "financial-1", base_url: "http://127.0.0.1:4401", weight: 1}
       ]
     ],
     orders: [
