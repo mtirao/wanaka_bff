@@ -20,8 +20,14 @@ defmodule WanakaBff.Middleware.Cors do
         conn
         |> put_resp_header("access-control-allow-origin", origin)
         |> put_resp_header("access-control-allow-credentials", "true")
-        |> put_resp_header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-        |> put_resp_header("access-control-allow-headers", "content-type, authorization, x-request-id")
+        |> put_resp_header(
+          "access-control-allow-methods",
+          "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+        )
+        |> put_resp_header(
+          "access-control-allow-headers",
+          "content-type, authorization, x-request-id"
+        )
         |> put_resp_header("vary", "Origin")
       else
         conn

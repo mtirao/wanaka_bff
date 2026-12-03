@@ -53,7 +53,11 @@ defmodule WanakaBff.LB.CircuitBreaker do
   Transitions an `:open` circuit to `:half_open` after the cooldown window elapses.
   """
   @spec maybe_half_open(Backend.t(), pos_integer(), integer()) :: Backend.t()
-  def maybe_half_open(%Backend{circuit: :open, opened_at_ms: opened_at} = backend, cooldown_ms, now_ms)
+  def maybe_half_open(
+        %Backend{circuit: :open, opened_at_ms: opened_at} = backend,
+        cooldown_ms,
+        now_ms
+      )
       when is_integer(opened_at) do
     if now_ms - opened_at >= cooldown_ms do
       %Backend{backend | circuit: :half_open, consecutive_failures: 0}
